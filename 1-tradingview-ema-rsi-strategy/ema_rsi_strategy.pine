@@ -1,0 +1,243 @@
+//@version=6
+// EMA Cross + RSI Filter
+// Pine Script v6 strategy template.
+//
+// Non-repainting choices, matching TradingView's guidance:
+//   - calc_on_every_tick      = false  (the script runs on the bar close)
+//   - calc_on_order_fills     = false  (no extra historical fills)
+//   - process_orders_on_close = false  (market orders fill on the next bar's open)
+// Signals also require barstate.isconfirmed. The trailing stop ratchets on
+// closed bars only. It does not use trail_points / trail_offset, which
+// TradingView simulates inside the bar and can repaint.
+//
+// Stop and take-profit are working orders at prices fixed from a closed bar.
+// If one later bar trades through both, the tester must assume which was hit
+// first. Use standard candles. Heikin Ashi, Renko, and range charts distort signals.
+//
+// Technical automation and backtesting education only. Not financial advice.
+
+strategy(
+     "EMA Cross + RSI Filter",
+     shorttitle                 = "EMA-RSI",
+     overlay                    = true,
+     initial_capital            = 100000,
+     currency                   = currency.USD,
+     default_qty_type           = strategy.percent_of_equity,
+     default_qty_value          = 25,
+     commission_type            = strategy.commission.percent,
+     commission_value           = 0.05,
+     slippage                   = 1,
+     pyramiding                 = 0,
+     process_orders_on_close    = false,
+     calc_on_every_tick         = false,
+     calc_on_order_fills        = false,
+     margin_long                = 100,
+     margin_short               = 100,
+     fill_orders_on_standard_ohlc = true)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+
+grpEma   = "EMA"
+grpRsi   = "RSI Filter"
+grpRisk  = "Risk Management"
+grpTrail = "Trailing Stop"
+grpVis   = "Visuals"
+grpAlert = "Alerts"
+
+fastLen = input.int(9, "Fast EMA length", minval=1, group=grpEma, tooltip="Shorter average. Must be lower than the slow length.")
+slowLen = input.int(21, "Slow EMA length", minval=2, group=grpEma)
+emaSrc  = input.source(close, "EMA source", group=grpEma)
+
+rsiLen      = input.int(14, "RSI length", minval=1, group=grpRsi)
+rsiLongMin  = input.float(50.0, "Long RSI minimum", minval=0.0, maxval=100.0, step=0.5, group=grpRsi, tooltip="A long cross is allowed only when RSI is at or above this level.")
+rsiShortMax = input.float(50.0, "Short RSI maximum", minval=0.0, maxval=100.0, step=0.5, group=grpRsi, tooltip="A short cross is allowed only when RSI is at or below this level.")
+useRsi      = input.bool(true, "Use RSI trend filter", group=grpRsi)
+allowShort  = input.bool(true, "Allow short entries", group=grpRsi, tooltip="Turn this off for long-only equity tests.")
+
+riskMode = input.string("ATR", "Stop / target mode", options=["Percent", "ATR"], group=grpRisk, tooltip="Distances are measured from the signal bar's close.")
+slPct    = input.float(2.0, "Stop-loss %", minval=0.1, step=0.1, group=grpRisk)
+tpPct    = input.float(4.0, "Take-profit %", minval=0.1, step=0.1, group=grpRisk)
+atrLen   = input.int(14, "ATR length", minval=1, group=grpRisk)
+slAtr    = input.float(1.5, "Stop-loss ATR multiple", minval=0.1, step=0.1, group=grpRisk)
+tpAtr    = input.float(3.0, "Take-profit ATR multiple", minval=0.1, step=0.1, group=grpRisk)
+sizeMode = input.string("Percent of equity", "Position sizing", options=["Percent of equity", "Fixed risk %"], group=grpRisk, tooltip="Fixed risk % sizes the order so the stop distance risks that percent of equity. Quantity is in units of the symbol (shares, coins, or contracts), not exchange lots.")
+equityPct = input.float(25.0, "Equity % per trade", minval=1.0, maxval=100.0, step=1.0, group=grpRisk)
+riskPct   = input.float(1.0, "Risk % of equity", minval=0.1, maxval=20.0, step=0.1, group=grpRisk)
+
+useTrail  = input.bool(false, "Enable trailing stop", group=grpTrail, tooltip="On each closed bar the stop ratchets toward price and never loosens. This is not TradingView's intrabar trail_points mode.")
+trailMode = input.string("ATR", "Trail mode", options=["Percent", "ATR"], group=grpTrail)
+trailPct  = input.float(1.5, "Trail %", minval=0.1, step=0.1, group=grpTrail)
+trailAtr  = input.float(2.0, "Trail ATR multiple", minval=0.1, step=0.1, group=grpTrail)
+
+showEmas    = input.bool(true, "Plot EMAs", group=grpVis)
+showSignals = input.bool(true, "Plot BUY / SELL markers", group=grpVis)
+showLevels  = input.bool(true, "Plot stop and target", group=grpVis)
+showTable   = input.bool(true, "Show status table", group=grpVis)
+
+sendAlerts     = input.bool(true, "Send JSON webhook alerts", group=grpAlert)
+alertOnEntries = input.bool(true, "Alert on entries", group=grpAlert)
+alertOnExits   = input.bool(true, "Alert on exits", group=grpAlert)
+strategyName   = input.string("EMA-RSI", "Strategy name in the payload", group=grpAlert)
+webhookSecret  = input.string("", "Webhook secret", group=grpAlert, tooltip="Optional shared secret. Quotes are stripped so the JSON stays valid. Leave blank until you connect a bot.")
+
+// ── Indicators ──────────────────────────────────────────────────────────────
+
+fastEma = ta.ema(emaSrc, fastLen)
+slowEma = ta.ema(emaSrc, slowLen)
+rsi     = ta.rsi(close, rsiLen)
+atr     = ta.atr(atrLen)
+
+f_num(float v) =>
+    na(v) ? "null" : str.tostring(v, format.mintick)
+
+f_payload(string action, string side, string reason, float price, float sl, float tp) =>
+    string safeSecret = str.replace_all(webhookSecret, "\"", "")
+    string safeName   = str.replace_all(strategyName, "\"", "")
+    string safeReason = str.replace_all(reason, "\"", "")
+    string s = "{"
+    s += "\"secret\":\"" + safeSecret + "\","
+    s += "\"strategy\":\"" + safeName + "\","
+    s += "\"action\":\"" + action + "\","
+    s += "\"side\":\"" + side + "\","
+    s += "\"symbol\":\"" + syminfo.tickerid + "\","
+    s += "\"exchange\":\"" + syminfo.prefix + "\","
+    s += "\"currency\":\"" + syminfo.currency + "\","
+    s += "\"timeframe\":\"" + timeframe.period + "\","
+    s += "\"price\":" + f_num(price) + ","
+    s += "\"stop_loss\":" + f_num(sl) + ","
+    s += "\"take_profit\":" + f_num(tp) + ","
+    s += "\"rsi\":" + (na(rsi) ? "null" : str.tostring(rsi, "#.##")) + ","
+    s += "\"fast_ema\":" + f_num(fastEma) + ","
+    s += "\"slow_ema\":" + f_num(slowEma) + ","
+    s += "\"reason\":\"" + safeReason + "\","
+    s += "\"time\":\"" + str.format_time(time, "yyyy-MM-dd'T'HH:mm:ssZ", syminfo.timezone) + "\""
+    s += "}"
+    s
+
+// ── Signal ──────────────────────────────────────────────────────────────────
+
+bool lengthOk   = fastLen < slowLen
+bool crossUp    = ta.crossover(fastEma, slowEma)
+bool crossDn    = ta.crossunder(fastEma, slowEma)
+bool rsiLongOk  = not useRsi or rsi >= rsiLongMin
+bool rsiShortOk = not useRsi or rsi <= rsiShortMax
+
+float slDist = riskMode == "Percent" ? close * slPct / 100.0 : atr * slAtr
+float tpDist = riskMode == "Percent" ? close * tpPct / 100.0 : atr * tpAtr
+bool levelsOk = not na(slDist) and slDist > 0 and not na(tpDist) and tpDist > 0 and not na(rsi) and not na(atr)
+
+float riskQty = slDist > 0 ? (strategy.equity * riskPct / 100.0) / slDist : na
+bool qtyOk = sizeMode == "Percent of equity" or (not na(riskQty) and riskQty > 0)
+
+bool longSetup  = crossUp and rsiLongOk
+bool shortSetup = crossDn and rsiShortOk and allowShort
+bool enterLong  = barstate.isconfirmed and lengthOk and levelsOk and qtyOk and longSetup and strategy.position_size <= 0
+bool enterShort = barstate.isconfirmed and lengthOk and levelsOk and qtyOk and shortSetup and strategy.position_size >= 0
+
+// Planned protective prices. Stored on the signal bar; the working order is
+// placed once the position is visible (the fill bar). While trailing is on,
+// the stop only tightens.
+var float stopPrice = na
+var float limitPrice = na
+var int   signalBar = na
+
+if enterLong
+    if sendAlerts and alertOnExits and strategy.position_size < 0
+        alert(f_payload("exit_short", "buy", "reverse", close, stopPrice, limitPrice), alert.freq_once_per_bar_close)
+    strategy.cancel("S-Exit")
+    stopPrice := math.round_to_mintick(close - slDist)
+    limitPrice := math.round_to_mintick(close + tpDist)
+    signalBar := bar_index
+    if sizeMode == "Percent of equity"
+        strategy.entry("Long", strategy.long, qty=equityPct, qty_type=strategy.percent_of_equity, comment="enter_long")
+    else
+        strategy.entry("Long", strategy.long, qty=riskQty, comment="enter_long")
+    strategy.exit("L-Exit", from_entry="Long", stop=stopPrice, limit=limitPrice, comment_profit="take_profit", comment_loss=useTrail ? "stop_or_trail" : "stop_loss")
+    if sendAlerts and alertOnEntries
+        alert(f_payload("enter_long", "buy", "ema_cross_up", close, stopPrice, limitPrice), alert.freq_once_per_bar_close)
+else if enterShort
+    if sendAlerts and alertOnExits and strategy.position_size > 0
+        alert(f_payload("exit_long", "sell", "reverse", close, stopPrice, limitPrice), alert.freq_once_per_bar_close)
+    strategy.cancel("L-Exit")
+    stopPrice := math.round_to_mintick(close + slDist)
+    limitPrice := math.round_to_mintick(close - tpDist)
+    signalBar := bar_index
+    if sizeMode == "Percent of equity"
+        strategy.entry("Short", strategy.short, qty=equityPct, qty_type=strategy.percent_of_equity, comment="enter_short")
+    else
+        strategy.entry("Short", strategy.short, qty=riskQty, comment="enter_short")
+    strategy.exit("S-Exit", from_entry="Short", stop=stopPrice, limit=limitPrice, comment_profit="take_profit", comment_loss=useTrail ? "stop_or_trail" : "stop_loss")
+    if sendAlerts and alertOnEntries
+        alert(f_payload("enter_short", "sell", "ema_cross_down", close, stopPrice, limitPrice), alert.freq_once_per_bar_close)
+else if strategy.position_size > 0 and not na(stopPrice)
+    if useTrail and not na(signalBar) and bar_index > signalBar
+        float trailDist = trailMode == "Percent" ? close * trailPct / 100.0 : atr * trailAtr
+        if not na(trailDist) and trailDist > 0
+            stopPrice := math.round_to_mintick(math.max(stopPrice, high - trailDist))
+    strategy.exit("L-Exit", from_entry="Long", stop=stopPrice, limit=limitPrice, comment_profit="take_profit", comment_loss=useTrail ? "stop_or_trail" : "stop_loss")
+else if strategy.position_size < 0 and not na(stopPrice)
+    if useTrail and not na(signalBar) and bar_index > signalBar
+        float trailDist = trailMode == "Percent" ? close * trailPct / 100.0 : atr * trailAtr
+        if not na(trailDist) and trailDist > 0
+            stopPrice := math.round_to_mintick(math.min(stopPrice, low + trailDist))
+    strategy.exit("S-Exit", from_entry="Short", stop=stopPrice, limit=limitPrice, comment_profit="take_profit", comment_loss=useTrail ? "stop_or_trail" : "stop_loss")
+
+// Stop / target fills. A reverse already sent its exit alert on the signal bar;
+// the fill of that reverse also closes the old trade, so it is skipped here.
+if sendAlerts and alertOnExits and barstate.isconfirmed and strategy.closedtrades > strategy.closedtrades[1]
+    int idx = strategy.closedtrades - 1
+    int exitBar = strategy.closedtrades.exit_bar_index(idx)
+    bool reverseFill = strategy.opentrades > 0 and strategy.opentrades.entry_bar_index(0) == exitBar
+    if exitBar == bar_index and not reverseFill
+        float exitPx = strategy.closedtrades.exit_price(idx)
+        string entryId = strategy.closedtrades.entry_id(idx)
+        string exitComment = strategy.closedtrades.exit_comment(idx)
+        bool wasLong = entryId == "Long"
+        string reason = exitComment == "" ? "exit" : exitComment
+        string action = wasLong ? "exit_long" : "exit_short"
+        string side = wasLong ? "sell" : "buy"
+        alert(f_payload(action, side, reason, exitPx, stopPrice, limitPrice), alert.freq_once_per_bar_close)
+
+if strategy.position_size == 0 and not enterLong and not enterShort
+    stopPrice := na
+    limitPrice := na
+    signalBar := na
+
+// ── Plots ───────────────────────────────────────────────────────────────────
+
+color fastColor = #38BDF8
+color slowColor = #D4A853
+fastPlot = plot(showEmas ? fastEma : na, "Fast EMA", color=fastColor, linewidth=2)
+slowPlot = plot(showEmas ? slowEma : na, "Slow EMA", color=slowColor, linewidth=2)
+fill(fastPlot, slowPlot, color=fastEma >= slowEma ? color.new(#34D399, 88) : color.new(#F87171, 88), title="EMA cloud")
+
+plot(showLevels ? stopPrice : na, "Stop", color=#F87171, style=plot.style_linebr, linewidth=1)
+plot(showLevels ? limitPrice : na, "Target", color=#34D399, style=plot.style_linebr, linewidth=1)
+
+plotshape(showSignals and enterLong, title="Buy", style=shape.triangleup, location=location.belowbar, color=#34D399, size=size.small, text="BUY", textcolor=#34D399)
+plotshape(showSignals and enterShort, title="Sell", style=shape.triangledown, location=location.abovebar, color=#F87171, size=size.small, text="SELL", textcolor=#F87171)
+
+// ── Status table ────────────────────────────────────────────────────────────
+
+var table panel = table.new(position.top_right, 2, 8, bgcolor=#0B1220, border_width=1, border_color=#243049, frame_color=#D4A853, frame_width=1)
+
+f_row(table id, int row, string label, string value, color valueColor) =>
+    table.cell(id, 0, row, label, text_color=#94A3B8, bgcolor=#0B1220, text_halign=text.align_left, text_size=size.small)
+    table.cell(id, 1, row, value, text_color=valueColor, bgcolor=#111C33, text_halign=text.align_right, text_size=size.small)
+
+if barstate.islast
+    if not showTable
+        table.clear(panel, 0, 0, 1, 7)
+    else
+        string posTxt = strategy.position_size > 0 ? "Long" : strategy.position_size < 0 ? "Short" : "Flat"
+        color posColor = strategy.position_size > 0 ? #34D399 : strategy.position_size < 0 ? #F87171 : #E2E8F0
+        string biasTxt = not lengthOk ? "Check EMA lengths" : fastEma > slowEma and rsiLongOk ? "Bullish" : fastEma < slowEma and rsiShortOk ? "Bearish" : "Neutral"
+        color biasColor = biasTxt == "Bullish" ? #34D399 : biasTxt == "Bearish" ? #F87171 : #FBBF24
+        f_row(panel, 0, "Bias", biasTxt, biasColor)
+        f_row(panel, 1, "Position", posTxt, posColor)
+        f_row(panel, 2, "Fast EMA", na(fastEma) ? "—" : str.tostring(fastEma, format.mintick), #38BDF8)
+        f_row(panel, 3, "Slow EMA", na(slowEma) ? "—" : str.tostring(slowEma, format.mintick), #D4A853)
+        f_row(panel, 4, "RSI", na(rsi) ? "—" : str.tostring(rsi, "#.##"), #E2E8F0)
+        f_row(panel, 5, "Stop", na(stopPrice) ? "—" : str.tostring(stopPrice, format.mintick), #F87171)
+        f_row(panel, 6, "Target", na(limitPrice) ? "—" : str.tostring(limitPrice, format.mintick), #34D399)
+        f_row(panel, 7, "Trail", useTrail ? "On" : "Off", useTrail ? #34D399 : #94A3B8)
